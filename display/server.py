@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,7 +50,7 @@ CACHE_DIR = cache_dir() / "lyrics"
 
 LRCLIB = "https://lrclib.net/api"
 USER_AGENT = "soloist-display (https://github.com/elvisdragonmao/soloist-display)"
-# A track LRCLIB had nothing for is asked again after this long.
+# Check missing and instrumental entries again in case LRCLIB has new lyrics.
 MISS_TTL = 6 * 3600
 # The display window as wlroots compositors know it (see open.py).
 APP_ID = os.environ.get("SOLOIST_DISPLAY_APP_ID", "chrome-127.0.0.1__-Default")
@@ -76,38 +77,86 @@ def pick(record):
     }
 
 
+def normalized_name(value):
+    return " ".join(unicodedata.normalize("NFKC", value or "").casefold().split())
+
+
 def find_lyrics(track, artist, album, duration):
-    """Exact match first, then the closest search result that has synced lyrics."""
+    """Look up the artist first, then use matching release metadata as a fallback."""
     params = {"track_name": track, "artist_name": artist}
     if album:
         params["album_name"] = album
     if duration:
         params["duration"] = round(duration)
     record = lrclib("get", params)
-    if record and (record.get("syncedLyrics") or record.get("instrumental")):
+    if record and record.get("syncedLyrics") and not record.get("instrumental"):
         return pick(record)
+
+    title = normalized_name(track)
+    album_name = normalized_name(album)
+    artist_name = normalized_name(artist)
+
+    def duration_difference(candidate):
+        return abs((candidate.get("duration") or 0) - duration) if duration else 0
+
+    def matches_artist(candidate):
+        name = normalized_name(candidate.get("artistName"))
+        return name == artist_name or artist_name in name.split(" - ")
 
     results = lrclib("search", {"track_name": track, "artist_name": artist}) or []
+    candidates = [
+        candidate for candidate in results
+        if normalized_name(candidate.get("trackName")) == title
+        and matches_artist(candidate)
+        and duration_difference(candidate) <= 4
+        and not candidate.get("instrumental")
+        and (candidate.get("syncedLyrics") or candidate.get("plainLyrics"))
+    ]
+    if record and record.get("plainLyrics") and not record.get("instrumental"):
+        candidates.append(record)
+    if candidates:
+        best = min(candidates, key=lambda candidate: (
+            not candidate.get("syncedLyrics"),
+            normalized_name(candidate.get("albumName")) != album_name,
+            duration_difference(candidate),
+        ))
+        return pick(best)
 
-    def score(r):
-        off = abs((r.get("duration") or 0) - duration) if duration else 0
-        return (not r.get("syncedLyrics"), off)
-
-    results = [r for r in results if not duration or abs((r.get("duration") or 0) - duration) <= 4]
-    results.sort(key=score)
-    if results:
-        return pick(results[0])
-    if record:
-        return pick(record)
-    return None
+    # A single with the same name as its track gives us only one independent
+    # name to compare when the artist differs.
+    if album_name and album_name != title and duration:
+        results = lrclib("search", {"track_name": track, "album_name": album}) or []
+        candidates = [
+            candidate for candidate in results
+            if normalized_name(candidate.get("trackName")) == title
+            and normalized_name(candidate.get("albumName")) == album_name
+            and duration_difference(candidate) <= 2
+            and not candidate.get("instrumental")
+            and (candidate.get("syncedLyrics") or candidate.get("plainLyrics"))
+        ]
+        if candidates:
+            artists = {normalized_name(candidate.get("artistName")) for candidate in candidates}
+            lyrics = {
+                "".join(character for character in normalized_name(
+                    candidate.get("plainLyrics") or candidate.get("syncedLyrics")
+                ) if character.isalnum())
+                for candidate in candidates
+            }
+            if len(artists) == 1 or len(lyrics) == 1:
+                return pick(min(candidates, key=lambda candidate: (
+                    not candidate.get("syncedLyrics"),
+                    duration_difference(candidate),
+                )))
+    return pick(record) if record else None
 
 
 def cached_lyrics(key, track, artist, album, duration):
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    path = CACHE_DIR / f"{key}.json"
+    # Previous lookups may have cached a miss or the wrong instrumental flag.
+    path = CACHE_DIR / f"{key}-v2.json"
     if path.exists():
         data = json.loads(path.read_text())
-        if data.get("found") or time.time() - data.get("at", 0) < MISS_TTL:
+        if data.get("synced") or data.get("plain") or time.time() - data.get("at", 0) < MISS_TTL:
             return data
     lyrics = find_lyrics(track, artist, album, duration)
     data = {"found": lyrics is not None, "at": time.time(), **(lyrics or {})}
