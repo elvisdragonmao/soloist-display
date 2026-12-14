@@ -74,15 +74,13 @@ def wait_for_server(seconds=60):
 
 def focus_existing():
     """Bring an open display to the front, full screen. True if it was open."""
-    if sys.platform.startswith("linux") and os.environ.get("WAYLAND_DISPLAY") and shutil.which("wlrctl"):
-        match = f"app_id:{APP_ID}"
-        if subprocess.run(["wlrctl", "toplevel", "find", match]).returncode != 0:
-            return False
-        subprocess.run(["wlrctl", "toplevel", "focus", match])
-        if subprocess.run(["wlrctl", "toplevel", "find", match, "state:fullscreen"]).returncode != 0:
-            subprocess.run(["wlrctl", "toplevel", "fullscreen", match])
-        return True
-    return False
+    match = f"app_id:{APP_ID}"
+    if subprocess.run(["wlrctl", "toplevel", "find", match]).returncode != 0:
+        return False
+    subprocess.run(["wlrctl", "toplevel", "focus", match])
+    if subprocess.run(["wlrctl", "toplevel", "find", match, "state:fullscreen"]).returncode != 0:
+        subprocess.run(["wlrctl", "toplevel", "fullscreen", match])
+    return True
 
 
 def main():
@@ -94,7 +92,9 @@ def main():
     args = parser.parse_args()
     URL = args.url
 
-    if focus_existing():
+    wayland = sys.platform.startswith("linux") and bool(os.environ.get("WAYLAND_DISPLAY"))
+    compositor_fullscreen = wayland and shutil.which("wlrctl") and URL == "http://127.0.0.1:8787/"
+    if compositor_fullscreen and not args.print and focus_existing():
         return
     status = wait_for_server()
     if status is None:
@@ -110,7 +110,6 @@ def main():
         browser,
         f"--user-data-dir={profile_dir()}",
         f"--app={URL}",
-        "--start-fullscreen",
         "--no-first-run",
         "--no-default-browser-check",
         "--noerrdialogs",
@@ -119,10 +118,12 @@ def main():
         "--disable-features=Translate,TranslateUI",
         "--check-for-update-interval=31536000",
     ]
+    if not compositor_fullscreen:
+        cmd.append("--start-fullscreen")
     if sys.platform.startswith("linux"):
         # No keyring prompt on a kiosk with nobody to type a password.
         cmd.append("--password-store=basic")
-        if os.environ.get("WAYLAND_DISPLAY"):
+        if wayland:
             cmd.append("--ozone-platform=wayland")
     if args.print:
         print(subprocess.list2cmdline(cmd) if os.name == "nt" else " ".join(map(str, cmd)))
@@ -134,6 +135,16 @@ def main():
     else:
         subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if compositor_fullscreen:
+            # Wait for Chromium to map the window before asking the compositor
+            # to size it. Chromium's startup fullscreen can letterbox on labwc.
+            try:
+                subprocess.run(["wlrctl", "toplevel", "waitfor", f"app_id:{APP_ID}"],
+                               timeout=15, check=True)
+            except (OSError, subprocess.SubprocessError) as error:
+                sys.exit(f"could not find the display window: {error}")
+            if not focus_existing():
+                sys.exit("the display window closed before entering full screen")
 
 
 if __name__ == "__main__":
